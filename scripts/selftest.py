@@ -29,6 +29,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -197,8 +198,36 @@ def main() -> int:
     print(f"== fixtures dir: {fx} ==")
 
     # ---- 0. service reachable + /docs ----
-    code, body = get(args.base_url, "/healthz")
-    check("GET /healthz 200", code == 200 and '"status":"ok"' in body.replace(" ", ""), body[:200])
+    # The new /healthz only returns 200 after the background probe has really
+    # verified the built-in sample chain; right after `docker compose up` the
+    # first round may still be running and /healthz can answer 503 "probing".
+    health_code, health_body, health_ms = 0, "", 0.0
+    for _ in range(60):
+        t0 = time.monotonic()
+        health_code, health_body = get(args.base_url, "/healthz")
+        health_ms = (time.monotonic() - t0) * 1000
+        compact = health_body.replace(" ", "")
+        if health_code == 200 and '"status":"ok"' in compact and '"ready":true' in compact:
+            break
+        time.sleep(1)
+    check("GET /healthz 200 after readiness probe",
+          health_code == 200 and '"status":"ok"' in health_body.replace(" ", ""),
+          f"status={health_code} body={health_body[:200]}")
+    try:
+        health_json = json.loads(health_body)
+        probe = health_json.get("probe") or {}
+        verification = probe.get("verification") or {}
+        check("GET /healthz ready=true with a real sample verify round",
+              health_json.get("ready") is True and probe.get("ok") is True
+              and verification.get("ok") is True
+              and "verify" in " ".join(verification.get("command", [])),
+              health_body[:300])
+        check("GET /healthz sample verification output is OpenSSL OK",
+              "OK" in (verification.get("output") or ""), verification.get("output", ""))
+        check("GET /healthz answered within the 5s Compose deadline",
+              health_ms < 5000, f"{health_ms:.0f}ms")
+    except json.JSONDecodeError:
+        check("GET /healthz body is JSON", False, health_body[:200])
     code, docs = get(args.base_url, "/docs")
     check("GET /docs serves Swagger UI", code == 200 and "swagger" in docs.lower(), f"status={code}")
     code, bundle = get(args.base_url, "/static/swagger/swagger-ui-bundle.js")

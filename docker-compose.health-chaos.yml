@@ -1,0 +1,23 @@
+# Chaos/recovery override for the /healthz readiness probe.
+#
+# Use together with the base compose file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.health-chaos.yml up -d --build
+#   bash scripts/health_chaos_compose.sh
+#
+# It replaces the real OpenSSL with scripts/health-chaos/fake-openssl.sh, whose
+# behavior (pass / fail / hang) is switched at runtime by writing the mode file
+# bind-mounted from ./test-work/health-chaos/mode/mode.  Fast probe timings keep
+# the drill short.  This file is never used by the normal deployment.
+services:
+  chain-planner:
+    environment:
+      - OPENSSL_BIN=/opt/health-chaos/fake-openssl.sh
+      - HEALTH_RESULT_TTL=2
+      - HEALTH_PROBE_TIMEOUT=3
+      - HEALTH_HTTP_WAIT=1
+      - HEALTH_RETRY_INTERVAL=1
+      - HEALTH_FAKE_MODE_FILE=/tmp/health-chaos-mode/mode
+    volumes:
+      - ./scripts/health-chaos/fake-openssl.sh:/opt/health-chaos/fake-openssl.sh:ro
+      - ./test-work/health-chaos/mode:/tmp/health-chaos-mode

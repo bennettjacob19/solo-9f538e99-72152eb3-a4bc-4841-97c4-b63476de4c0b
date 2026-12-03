@@ -28,7 +28,60 @@ docker compose up --build
 健康检查与 `/tmp` 临时卷。
 
 在 `/docs` 页面：找到 **POST /api/v1/chain/plan** → **Try it out** → 粘贴请求
-JSON → **Execute**。
+JSON → **Execute**。`GET /healthz` 也可在 `/docs` 里直接 Try it out 查看就绪状态与
+最近一轮样例核验明细。
+
+### `/healthz` 就绪判定（真实 OpenSSL 样例链，不再是版本探测）
+
+旧 `/healthz` 只起一个一次性 verifier 跑 `openssl version`：OpenSSL 能报版本但
+`verify` 跑不起来、或临时目录建不出来时仍返回 200，Compose 会把容器误判健康。
+现在 `/healthz` 由进程内的**单后台探针线程**驱动，每一轮都用**与试配完全相同的**
+`app.openssl_verify.OpenSSLVerifier`——同一 `OPENSSL_BIN`（`app.openssl_verify
+.configured_openssl_binary()` 是唯一解析点）、同一套隔离 argv、同样在
+`tempfile` 临时目录写 `leaf.pem / roots.pem / untrusted.pem`——核验随镜像内置的
+样例 PKI（`app/healthcheck_pki/`：`health-leaf` + `health-intermediate`，锚定
+`health-root`，域名 `healthcheck.edge-chain-planner.local`，按
+`-attime now -purpose sslserver -verify_hostname` 核验，可用
+`scripts/make_health_pki.sh` 重新生成）。
+
+- **首次核验通过前一律 503**（`status:"probing"`，说明正在探测）；通过后才 **200**
+  （`status:"ok","ready":true`，响应体含最近一轮的 argv、OpenSSL 输出、版本、
+  轮次、完成时间与年龄）。
+- 成功结果**最多沿用 10 秒**（`HEALTH_RESULT_TTL`）；到期后台立即开新一轮。交接
+  窗口内 `/healthz` 最多等待 `HEALTH_HTTP_WAIT`（默认 2s，上限 4s），仍无新结果则
+  回 **503** `status:"rechecking"`——绝不用超龄结果报就绪。
+- **并发探针共用正在执行的一轮**：只有一个 worker 线程、同一时刻只有一轮，HTTP
+  请求经 Condition 等待同一轮完成并被同一 `notify_all` 唤醒，不会各自拉起 OpenSSL。
+- 处理器最长阻塞 `HEALTH_HTTP_WAIT`（2s），加上 JSON 序列化仅毫秒级，保证在
+  Compose 健康检查的 **5 秒期限**内收到回包。容器健康检查改为仅用标准库的
+  `python -m app.healthcheck_cli`（HTTP 超时 4s、要求 `ready:true`；失败时把 503
+  响应体打进 stderr，`docker inspect`/`docker logs` 可见原因），Dockerfile 的
+  `HEALTHCHECK` 与 compose 一致。
+- 探测失败回 **503** `status:"unhealthy"` 并给出人类可读原因与完整 OpenSSL 结果；
+  超时轮以 `start_new_session` 起进程组，超时后 `killpg(SIGTERM)`、宽限 2s 再
+  `SIGKILL`，并在 `finally` 中 `shutil.rmtree` 临时目录——**卡住的探测进程会被
+  收回、临时文件会清理**。
+- 失败后每 `HEALTH_RETRY_INTERVAL`（默认 2s）自动重试；OpenSSL 或临时目录恢复后
+  **无需重启**即重新 200。正常试配在各自请求的 verifier 与 FastAPI 线程池中执行，
+  **不等待探测轮结束**。
+- 可调环境变量（compose 已显式给出默认值）：`HEALTH_RESULT_TTL=10`、
+  `HEALTH_PROBE_TIMEOUT=10`（单轮 OpenSSL 超时，后台执行，不受 5s HTTP 期限约束）、
+  `HEALTH_HTTP_WAIT=2`、`HEALTH_RETRY_INTERVAL=2`。
+
+故障演练（实测“卡住的探测能否收回、依赖恢复后能否免重启重新就绪”）：
+
+```bash
+# 本地真实栈（venv 装好 requirements 后；用可切换 pass/fail/hang 的假 OpenSSL）
+.venv/bin/python scripts/verify_health_chaos.py      # 24 项断言，全绿才退出 0
+
+# Docker Compose 版：一条命令完成——脚本先建好模式目录再起 chaos override
+# （挂载可切换 pass/fail/hang 的假 OpenSSL），自动做并发 20 探针、超时收
+# 进程/清目录、503 原因、免重启恢复（同一容器 PID），最后恢复标准栈试配
+bash scripts/health_chaos_compose.sh
+# 也可手动分两步（先建 test-work/health-chaos/mode/mode 写 pass）：
+#   docker compose -f docker-compose.yml -f docker-compose.health-chaos.yml up -d --build
+#   bash scripts/health_chaos_compose.sh
+```
 
 ### 用自带 PKI 夹具试配（含交叉签名场景）
 
@@ -186,15 +239,18 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 （4 张时 65 条、2 张时 5 条），每条都用测试脚本自己拼的严格
 `openssl verify` 命令逐组核验，算出真实的共同/逐组最小字节，再与 API 答案比对。
 
-最近一次在本仓库环境的运行结果：
+最近一次在本仓库环境的运行结果（`scripts/selftest.py` 已会先轮询 `/healthz`
+直到首次样例核验通过）：
 
 ```
-== RESULT: 55 passed, 0 failed, 55 total ==
+== RESULT: 58 passed, 0 failed, 58 total ==
 ```
 
-覆盖要点：
+覆盖要点（原 55 项全部保留，新增 4 项健康探针契约检查）：
 
-- `/healthz`、`/docs`、内置 Swagger 资源（bundle/CSS）、`/openapi.json` 可访问；
+- `/healthz` 轮询到 200 且 `ready:true`、`probe.ok` 且内含真实 `openssl verify`
+  argv 与 `leaf.pem: OK` 输出、响应耗时 < 5s；`/docs`、内置 Swagger 资源
+  （bundle/CSS）、`/openapi.json` 可访问；
 - 夹具确实构成“同名同公钥、不同 DER/签发者”的交叉对；
 - cross：API 返回 `common_chain_found`，大小与暴力预言机一致（2633 B），
   ≤ 限额，报告大小=选中 DER 之和；返回链被自测脚本对两组**独立复算 OpenSSL
@@ -220,67 +276,140 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 ## 5. 仓库结构
 
 ```
-Dockerfile              # python:3.12-slim + openssl + 依赖
-docker-compose.yml      # 8080:8000、健康检查、/tmp tmpfs
+Dockerfile              # python:3.12-slim + openssl + 依赖；HEALTHCHECK 跑 app.healthcheck_cli
+docker-compose.yml      # 8080:8000、/healthz 健康检查（5s 期限）、/tmp tmpfs、探针环境变量
+docker-compose.health-chaos.yml  # 健康探针混沌演练 override（假 OpenSSL + 模式挂载）
 requirements.txt        # fastapi/uvicorn/pydantic/cryptography 固定版本
 .dockerignore
 app/
-  main.py               # FastAPI、离线 /docs（内置 Swagger 资源）、路由、异常处理
+  main.py               # FastAPI、离线 /docs（内置 Swagger 资源）、路由、异常处理、lifespan 启动探针
+  health.py             # /healthz 单飞后台探针：内置样例链、10s TTL、probing/rechecking/unhealthy 状态机
+  healthcheck_cli.py    # 容器 HEALTHCHECK 客户端（仅标准库；200+ready 才退出 0）
+  healthcheck_pki/     # 内置样例 PKI：health-root/intermediate/leaf.pem + health-sample.json
   schemas.py            # 请求/响应 Pydantic 模型与校验
   certstore.py          # PEM 拆分/解析、证书元数据、签发边图、时间/域名归一
-  openssl_verify.py     # openssl verify 子进程封装（隔离信任、缓存、审计）
+  openssl_verify.py     # openssl verify 封装（隔离信任、有界缓存、进程组超时回收、临时目录清理）
   planner.py            # 按 DER 字节最小的 best-first 链搜索
   service.py            # 编排：解析→共同搜索→逐组评估→响应组装
   static/swagger/       # 内置 Swagger UI 5.x 资源（离线 /docs）
 scripts/
   make_fixtures.sh      # OpenSSL 生成交叉签名/无共同链两套 PKI
+  make_health_pki.sh    # 重新生成 app/healthcheck_pki 内置 10 年样例链并自验
   payload_from_fixtures.py  # 生成可粘贴 /docs 的请求 JSON
-  selftest.py           # 55 项端到端自测 + 独立暴力 OpenSSL 预言机
-test-work/              # （gitignore）生成的夹具、请求体与报告
+  selftest.py           # 58 项端到端自测 + 独立暴力 OpenSSL 预言机
+  verify_health_chaos.py   # 健康探针 24 项混沌/恢复实测（卡挂回收、清目录、免重启恢复、坏 TMPDIR）
+  health_chaos_compose.sh  # Docker Compose 版混沌演练 + 恢复标准栈试配
+  health-chaos/fake-openssl.sh  # pass/fail/hang 三态假 OpenSSL（按模式文件切换）
+test-work/              # （gitignore）生成的夹具、请求体、演练模式与报告
 ```
 
 ---
 
-## 6. 交付核对：已实现 / 已验证 / 待完成
+## 6. 交付核对：已修复 / 已验证 / 未完成
 
-### 已实现
+### 本次修复（`/healthz` 误判健康）
 
-- FastAPI 离线配链 API（`POST /api/v1/chain/plan`），含请求校验、结构化错误、
-  `/healthz`、`/openapi.json` 与**资源本地化的 `/docs`**（断网浏览器也能打开）。
-- 完整需求链路：域名、启用时刻（ISO/epoch）、叶证书、≤12 候选、多组信任根、
-  全链 DER 字节上限；组级限额可选；共同链与逐组结论两种响应。
-- 严格的“相邻逐级签发 + 不含自签根”有序链构造；交叉证书按 DER 身份分别参与。
-- 字节数按整条链 DER 总和计量；best-first 保证返回限额内全组通过的**最小字节**链。
-- 每组都用 OpenSSL CLI 核验**同一份返回链**，只信任该组根，覆盖启用时刻有效性、
-  `sslserver` 用途与域名；响应带完整命令与输出供审计。
-- 无共同链时逐组给出“同一限额内能否单独配成”、最小链/大小或超限/不可核验诊断。
-- Dockerfile + Docker Compose（含 openssl、健康检查）、PKI 夹具脚本、
-  payload 助手、55 项端到端自测与独立预言机、本说明。
+根因：旧 `/healthz` 每次请求都新建 `OpenSSLVerifier` 只执行 `openssl version`
+（构造时另跑一次 `verify -help`），完全没有执行 `verify`、也没有真正创建核验临时
+目录；因此“版本能报但 verify 跑不了”或“临时目录不可用”时仍返回 200，Compose
+健康检查（只认 200）把配链容器判为健康。
 
-### 已验证（本工作环境实测）
+改动清单（均在工作区，未提交 git）：
 
-- 应用在 Python 3.11 + `requirements.txt` 同版本依赖
-  （fastapi 0.115.6 / uvicorn 0.34.0 / pydantic 2.14.4 / cryptography 44.0.0）
-  下以 uvicorn 真实启动；`/openapi.json` 与 `/docs`（含本地静态资源）200。
-- 系统 OpenSSL 3.0.22 下，手工矩阵确认：`L+A+C` 与 `L+B+D` 对旧/新两组
-  严格隔离核验均 `OK`；`L+A` 仅旧组、`L+B` 仅新组；2030 时刻报过期、
-  错误域名报 `hostname mismatch`。
-- `scripts/selftest.py` 对运行中的 HTTP 服务 **55/55 全部通过**，且 API 的最优
-  大小/逐组大小与独立暴力枚举 + 直接 OpenSSL 核验的预言机完全一致。
-- `docker-compose.yml` 通过 YAML 解析与配置核对；Python 文件均通过编译/导入。
+- `app/health.py`（新增）：`HealthMonitor` 单后台 worker + Condition 的单飞探针；
+  每轮用 `OpenSSLVerifier` 对 `app/healthcheck_pki/` 内置样例链做真实核验；
+  首次成功才 200；成功结果 TTL 10s；HTTP 最多等待 `HEALTH_HTTP_WAIT`(2s)；
+  503 三态 `probing / rechecking / unhealthy`，失败带原因与完整核验 DTO；
+  失败按 `HEALTH_RETRY_INTERVAL` 自动重试，恢复免重启。
+- `app/healthcheck_pki/`（新增 4 个文件）：`health-root.pem`、
+  `health-intermediate.pem`、`health-leaf.pem`（10 年有效，SAN=
+  `healthcheck.edge-chain-planner.local`，leaf 带 serverAuth EKU）与
+  `health-sample.json`；由 `scripts/make_health_pki.sh` 可复现生成并自验。
+- `app/openssl_verify.py`（加固）：核验改为 `Popen(start_new_session=True)` +
+  `communicate(timeout=...)`；超时 `killpg(SIGTERM→SIGKILL)` 收回整组进程；
+  临时目录改为 `mkdtemp` + `finally shutil.rmtree`（超时/写失败也清理）；
+  新增逐调用 `timeout`；缓存改为有界 LRU（256）+ 锁与计数锁；新增
+  `configured_openssl_binary()` 作为规划与探针共用的 `OPENSSL_BIN` 唯一解析点。
+- `app/healthcheck_cli.py`（新增）：容器健康检查客户端（仅标准库），GET
+  `/healthz`、4s 超时、要求 200 且 `ready:true`，失败把响应体打到 stderr，
+  退出码 0/1。
+- `app/main.py`：`/healthz` 改为返回监控器状态码与 JSON；FastAPI lifespan
+  启动/停止探针线程（verifier 懒加载，不阻塞启动）；根路径与 OpenAPI 说明同步。
+- `docker-compose.yml` / `Dockerfile`：健康检查统一为 `python -m app.healthcheck_cli`
+  （HTTP 4s < Docker 5s 期限），compose 显式注入四个 `HEALTH_*` 调优变量；
+  `start_period=8s / interval=10s / timeout=5s / retries=5` 不变。
+- `scripts/selftest.py`：启动后先轮询 `/healthz` 就绪（最多 60s），新增 4 项
+  探针契约断言（200+ready、真实 verify argv/OK 输出、<5s 响应）。
+- `scripts/verify_health_chaos.py`（新增，24 项断言）、
+  `scripts/health_chaos_compose.sh`（新增，Docker 版演练）、
+  `docker-compose.health-chaos.yml`（新增 override）、
+  `scripts/health-chaos/fake-openssl.sh`（新增 pass/fail/hang 三态假 OpenSSL）、
+  `scripts/make_health_pki.sh`（新增）。
 
-### 待完成 / 已知限制
+### 已验证（本工作环境实测，2026-12-03）
 
-- **本沙箱没有 Docker 运行时**（无 `docker`/`podman` 二进制与 daemon、非 root），
-  因此 `docker compose up --build` 未在本机实际执行；镜像与编排已按标准方式编写、
-  依赖版本与实测一致，请在有 Docker 的环境执行一次
-  `docker compose up --build` 并跑 `python3 scripts/selftest.py --base-url http://localhost:8080`
-  做容器化验收。
+环境：沙箱内无 Docker daemon、非 root、user namespace 被禁；改用 Python 3.11.2
+venv 安装 `requirements.txt` 同版本依赖（fastapi 0.115.6 / uvicorn 0.34.0 /
+pydantic 2.14.4 / cryptography 44.0.0），以真实 uvicorn 启动 `app.main:app`，
+系统 OpenSSL 3.0.22。
+
+- **回归**：`python3 scripts/selftest.py --base-url http://127.0.0.1:8000`
+  → **58 passed, 0 failed**（原 55 项含交叉签名/暴力预言机全部保留通过，新增 4 项
+  健康探针检查通过）；报告写入 `test-work/selftest-pki/selftest-report.txt`。
+- **试配**：直接 POST 仓库自带可粘贴载荷
+  `test-work/selftest-pki/request-cross.json`（`/docs` 同款）→
+  `common_chain_found`、`chain_der_bytes=2633`、3 张证书、两组
+  `verification.ok=true`、耗时 0.07s；`/docs`、Swagger  bundle/CSS、
+  `/openapi.json` 均 200。
+- **就绪 TTL/期限**：每 0.5s 轮询 `/healthz` 持续 24s 跨越两个 10s 换轮点：
+  48/48 为 200，200 响应中记录的最大 `age_seconds=9.61`（从未超 10s），
+  换轮无缝（新轮 ~15ms），响应最大延迟 5ms（远低于 5s）。
+- **卡住探测收回 + 清理**（`scripts/verify_health_chaos.py`，假 OpenSSL 置 hang，
+  探针超时 3s）：20 个并发 `/healthz` 全部在 5s 内拿到 200/503；观测到恰好 1 个
+  `sleep 300` 进程组；超时 503（`timed_out:true`，原因含 “timed out” 与
+  “temporary directory … cleaned”）发布后 6s 内卡住进程消失；服务器
+  `TMPDIR` 下 `chain-verify-*` 目录残留为 0；容器同款命令
+  `python -m app.healthcheck_cli` 在 503 时退出 1 且 stderr 含 `healthz HTTP 503`。
+- **verify 失败**（假 OpenSSL 置 fail，版本/帮助正常、`verify` 退出 1）：
+  `/healthz` 503 且原因含模拟失败输出，CLI 退出 1。
+- **免重启恢复**：模式切回 pass 后，**同一个 uvicorn PID** 在 ~数秒内恢复
+  200 `ready:true`（新轮 `leaf.pem: OK`），CLI 退出 0；随后 10 并发探针全部 200。
+- **临时目录故障分支**：在测试进程内令 `tempfile.mkdtemp` 抛
+  PermissionError，`HealthMonitor._execute_round()` 记录失败且原因明确指向
+  temporary directory，`_build_response` 给出 503 体（真实黑盒 TMPDIR 因
+  CPython 回退 `/tmp` 无法复现，故用该确定性注入覆盖同一代码路径）。
+- **Compose 编排核对**：下载 Docker Compose v2.32.4 独立二进制，
+  `docker compose -f docker-compose.yml config` 与
+  `docker compose -f docker-compose.yml -f docker-compose.health-chaos.yml config`
+  均校验通过；渲染出的健康检查为 `CMD python -m app.healthcheck_cli`
+  （5s/10s/8s/5），混沌合并正确包含假 OpenSSL、模式文件 bind mount 与快速
+  `HEALTH_*` 变量，基础栈 `/tmp` tmpfs 保留。
+- 全部新增/修改 Python 文件通过 `compileall` 与导入；两个 shell 脚本通过
+  `bash -n`。
+
+### 未完成 / 已知限制
+
+- **本沙箱无法实际运行 `docker compose up --build`**：环境内没有 Docker/Podman
+  二进制与 daemon、当前用户非 root、unprivileged user namespace 被禁
+  （`unshare -Urn` Operation not permitted），因此镜像构建与
+  `scripts/health_chaos_compose.sh` 的容器内演练未在本机执行。编排已用真实
+  Compose v2.32.4 `config` 校验，应用行为已在“同版本依赖 + 真实 uvicorn + 真实
+  OpenSSL CLI”的本地栈与等价混沌夹具下完整实测。请在有 Docker 的环境执行最终
+  容器化验收：
+
+  ```bash
+  docker compose up --build                 # http://localhost:8080/docs
+  curl -sS http://localhost:8080/healthz    # 首次探针通过后应为 200 ready:true
+  python3 scripts/selftest.py --base-url http://localhost:8080          # 58/58
+  bash scripts/health_chaos_compose.sh      # 容器内卡住回收/免重启恢复演练
+  ```
+
 - 服务定位为离线内网/运维工具，**未内置鉴权与 TLS 监听**；生产部署应由网关/
   反向代理或网络策略限制访问。
 - 搜索设有 100,000 状态的安全阀，超出返回 `500 SEARCH_SPACE_TOO_LARGE`；
   12 候选与真实 PKI 的稀疏签发图下不会触发（自测最大枚举仅 65 个排列）。
 - 内置 Swagger UI 资源取自 `swagger-ui-dist@5`（已随仓库 vendored，含许可证
   文件）；若有严格供应链要求，可替换为内部托管的同版本资源。
-- 按约定未主动创建 git commit；全部改动位于工作区，可自行核对 `git status`
-  与 `git diff`（新文件未跟踪）。
+- 仓库 git 索引在基线归档中被置为“全部文件暂存删除”，工作区文件仍在；按约定
+  本次**未创建 git commit**，所有改动位于工作区（新增文件未跟踪），可自行核对
+  `git status` 与文件内容后再决定提交。

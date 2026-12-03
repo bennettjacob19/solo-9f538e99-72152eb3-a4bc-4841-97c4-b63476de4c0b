@@ -20,20 +20,50 @@ enforced by OpenSSL itself.
 
 The result (exit code, combined output, exact argv and OpenSSL version) is
 returned and embedded in the API response for auditability.
+
+The readiness probe (``app.health``) runs the *same* :class:`OpenSSLVerifier`
+code path against a built-in sample chain, so a healthy ``/healthz`` proves
+the exact binary and temporary-directory machinery that trial planning uses.
+
+Timeout handling is strict: the child is spawned in its own process group and
+on timeout the whole group is terminated (SIGTERM then SIGKILL), the child is
+reaped and the temporary directory is always removed.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import shutil
+import signal
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass
 
 from .certstore import split_pem_blocks
 
 # Environment variables that could make OpenSSL load extra trust anchors.
 _SCRUB_ENV = ("SSL_CERT_FILE", "SSL_CERT_DIR", "SSL_CERT_PATH")
+
+#: Maximum number of distinct verification outcomes kept in the memo cache.
+#: The cache is keyed by full PEM hashes plus time/domain, so a long-running
+#: service with many distinct requests must not grow it without bound.
+DEFAULT_CACHE_MAX = 256
+
+#: Grace period between SIGTERM and SIGKILL for a timed-out verify group.
+_KILL_GRACE_SECONDS = 2.0
+
+
+def configured_openssl_binary() -> str:
+    """Resolve the OpenSSL binary used by BOTH planning and the health probe.
+
+    Single source of truth for ``OPENSSL_BIN`` (default ``openssl``); the
+    ``/healthz`` sample probe and ``POST /api/v1/chain/plan`` therefore always
+    exercise the exact same configured executable.
+    """
+    return os.environ.get("OPENSSL_BIN", "openssl")
 
 
 @dataclass
@@ -58,15 +88,59 @@ class VerifyOutcome:
         }
 
 
+def _terminate_process_group(proc: subprocess.Popen) -> None:
+    """Kill every process in ``proc``'s process group and reap it.
+
+    The verify child is started with ``start_new_session=True`` so it is the
+    leader of a dedicated group; killing the group also reaps any wrapper or
+    grandchild (e.g. a misbehaving ``OPENSSL_BIN`` shim that spawns a hung
+    helper instead of exec-ing openssl).
+    """
+    try:
+        pgid = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        pgid = None
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=_KILL_GRACE_SECONDS)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=_KILL_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        # Last resort: leave the reaper to init; the SIGKILL above is pending.
+        pass
+
+
 class OpenSSLVerifier:
     """Memoizing wrapper around the ``openssl verify`` command."""
 
-    def __init__(self, binary: str = "openssl", timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        binary: str = "openssl",
+        timeout: float = 30.0,
+        cache_max: int = DEFAULT_CACHE_MAX,
+    ) -> None:
         self.binary = binary
         self.timeout = timeout
         self._version = self._detect_version()
         self._no_castore = self._detect_no_castore()
-        self._cache: dict[str, VerifyOutcome] = {}
+        self._cache: "OrderedDict[str, VerifyOutcome]" = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self._cache_max = max(0, int(cache_max))
         # Number of actual subprocess invocations (cache misses).
         self.invocations = 0
 
@@ -108,6 +182,7 @@ class OpenSSLVerifier:
         roots_pem: str,
         activation_epoch: int,
         domain: str,
+        timeout: float | None = None,
     ) -> VerifyOutcome:
         cache_key = "|".join(
             [
@@ -117,17 +192,26 @@ class OpenSSLVerifier:
                 domain,
             ]
         )
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            return cached
+        with self._cache_lock:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                self._cache.move_to_end(cache_key)
+                return cached
 
         outcome = self._run(
             chain_pem=chain_pem,
             roots_pem=roots_pem,
             activation_epoch=activation_epoch,
             domain=domain,
+            timeout=self.timeout if timeout is None else timeout,
         )
-        self._cache[cache_key] = outcome
+
+        with self._cache_lock:
+            self._cache[cache_key] = outcome
+            self._cache.move_to_end(cache_key)
+            while self._cache_max and len(self._cache) > self._cache_max:
+                self._cache.popitem(last=False)
+            self.invocations += 1
         return outcome
 
     def _run(
@@ -137,8 +221,8 @@ class OpenSSLVerifier:
         roots_pem: str,
         activation_epoch: int,
         domain: str,
+        timeout: float,
     ) -> VerifyOutcome:
-        self.invocations += 1
         try:
             chain_blocks = split_pem_blocks(chain_pem, label="deployed chain")
         except Exception as exc:
@@ -181,8 +265,27 @@ class OpenSSLVerifier:
         env["LANG"] = "C.UTF-8"
         env["LC_ALL"] = "C.UTF-8"
 
+        # The temporary directory is created explicitly and removed in a
+        # finally block so a timeout/kill or a write failure never leaks it.
         try:
-            with tempfile.TemporaryDirectory(prefix="chain-verify-") as tmp:
+            tmp = tempfile.mkdtemp(prefix="chain-verify-")
+        except Exception as exc:
+            return VerifyOutcome(
+                ok=False,
+                returncode=None,
+                output="",
+                argv=argv,
+                openssl_version=self._version,
+                error=(
+                    f"cannot create verification temporary directory "
+                    f"(tempfile.mkdtemp under {os.environ.get('TMPDIR') or '/tmp'}): {exc}. "
+                    "Check that the temporary filesystem is writable and has free space."
+                ),
+            )
+
+        proc: subprocess.Popen | None = None
+        try:
+            try:
                 with open(os.path.join(tmp, "chain.pem"), "w", encoding="utf-8") as fh:
                     fh.write(chain_pem)
                 with open(os.path.join(tmp, "leaf.pem"), "w", encoding="utf-8") as fh:
@@ -192,33 +295,57 @@ class OpenSSLVerifier:
                 if untrusted_pem.strip():
                     with open(os.path.join(tmp, "untrusted.pem"), "w", encoding="utf-8") as fh:
                         fh.write(untrusted_pem)
-
-                proc = subprocess.run(
-                    argv,
-                    cwd=tmp,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.timeout,
-                    check=False,
+            except OSError as exc:
+                return VerifyOutcome(
+                    ok=False,
+                    returncode=None,
+                    output="",
+                    argv=argv,
+                    openssl_version=self._version,
+                    error=f"cannot write verification files into {tmp}: {exc}",
                 )
-            output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+
+            # Own session/process group: on timeout we can reap the verify
+            # process and any descendants with killpg.
+            proc = subprocess.Popen(
+                argv,
+                cwd=tmp,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _terminate_process_group(proc)
+                try:
+                    stdout, stderr = proc.communicate(timeout=_KILL_GRACE_SECONDS)
+                except Exception:
+                    stdout, stderr = "", ""
+                output = ((stdout or "") + (stderr or "")).strip()
+                return VerifyOutcome(
+                    ok=False,
+                    returncode=proc.returncode,
+                    output=output,
+                    argv=argv,
+                    openssl_version=self._version,
+                    timed_out=True,
+                    error=(
+                        f"openssl verify timed out after {timeout:.0f}s; "
+                        "the stuck probe process group was terminated and its "
+                        "temporary directory was cleaned up"
+                    ),
+                )
+
+            output = ((stdout or "") + (stderr or "")).strip()
             return VerifyOutcome(
                 ok=proc.returncode == 0,
                 returncode=proc.returncode,
                 output=output,
                 argv=argv,
                 openssl_version=self._version,
-            )
-        except subprocess.TimeoutExpired:
-            return VerifyOutcome(
-                ok=False,
-                returncode=None,
-                output="",
-                argv=argv,
-                openssl_version=self._version,
-                timed_out=True,
-                error=f"openssl verify timed out after {self.timeout:.0f}s",
             )
         except FileNotFoundError as exc:
             return VerifyOutcome(
@@ -228,7 +355,7 @@ class OpenSSLVerifier:
                 argv=argv,
                 openssl_version=self._version,
                 error=f"OpenSSL binary not found ({self.binary!r}): {exc}. "
-                "Install openssl in the runtime image.",
+                "Install openssl in the runtime image or set OPENSSL_BIN.",
             )
         except Exception as exc:  # pragma: no cover - defensive
             return VerifyOutcome(
@@ -239,3 +366,7 @@ class OpenSSLVerifier:
                 openssl_version=self._version,
                 error=f"failed to run openssl verify: {exc}",
             )
+        finally:
+            if proc is not None and proc.poll() is None:
+                _terminate_process_group(proc)
+            shutil.rmtree(tmp, ignore_errors=True)

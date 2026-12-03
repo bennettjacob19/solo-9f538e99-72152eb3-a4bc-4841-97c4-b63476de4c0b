@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import traceback
 from typing import Any
 
@@ -18,7 +17,7 @@ from .certstore import (
     normalize_domain,
     split_pem_blocks,
 )
-from .openssl_verify import OpenSSLVerifier
+from .openssl_verify import OpenSSLVerifier, configured_openssl_binary
 from .planner import GroupSpec, SearchResult, find_min_chain
 from .schemas import PlanRequest
 
@@ -248,7 +247,7 @@ def plan_chain(req: PlanRequest) -> dict[str, Any]:
         group_root_subjects[g_in.name] = [r.subject_dn for r in unique_roots]
 
     # ---------- shared machinery ----------
-    verifier = OpenSSLVerifier(binary=os.environ.get("OPENSSL_BIN", "openssl"))
+    verifier = OpenSSLVerifier(binary=configured_openssl_binary())
     graph = LinkGraph()
     total_candidate_der = leaf.der_bytes + sum(c.der_bytes for c in usable)
 

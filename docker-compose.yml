@@ -9,14 +9,28 @@ services:
     ports:
       - "8080:8000"
     environment:
+      # The same binary is used by POST /api/v1/chain/plan and the /healthz
+      # sample-chain probe (app.health + app.openssl_verify).
       - OPENSSL_BIN=openssl
+      # /healthz serves a successful probe result for at most 10 seconds and
+      # runs one background round at a time.  The HTTP handler waits at most
+      # HEALTH_HTTP_WAIT seconds, well below the 5s healthcheck timeout.
+      - HEALTH_RESULT_TTL=10
+      - HEALTH_PROBE_TIMEOUT=10
+      - HEALTH_HTTP_WAIT=2
+      - HEALTH_RETRY_INTERVAL=2
     restart: unless-stopped
     # Read-only root filesystem is fine: the app only writes temporary files
-    # under /tmp while running openssl verification.
+    # under /tmp while running openssl verification (the probe cleans them).
     tmpfs:
       - /tmp:size=64m
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5).status==200 else 1)"]
+      # /healthz returns 200 only after a real `openssl verify` of the built-in
+      # sample chain succeeds.  The shared stdlib client (app.healthcheck_cli)
+      # prints the 503 body -- probe reason + OpenSSL output -- to stderr so
+      # `docker inspect`/`docker logs` shows why the container is not ready.
+      # Its 4s HTTP timeout leaves a 1s margin under Docker's 5s check timeout.
+      test: ["CMD", "python", "-m", "app.healthcheck_cli"]
       interval: 10s
       timeout: 5s
       start_period: 8s
